@@ -1,0 +1,98 @@
+---
+# patch.yml - Patch Amazon Linux 2023 / RHEL servers with a rolling, safe reboot.
+#
+# Variables you can override in the AAP job template (Extra variables or Survey):
+#   patch_reboot:        true/false  - reboot automatically if the update requires it (default: true)
+#   patch_security_only: true/false  - install only security updates (default: false)
+#   patch_releasever:    "latest"    - Amazon Linux 2023 only: move to the newest AL2023 release.
+#                                      Leave empty ("") to stay on the current release.
+#   patch_serial:        "50%"       - how many servers to patch at the same time
+
+- name: Patch Linux servers
+  hosts: all
+  become: true
+  serial: "{{ patch_serial | default('50%') }}"
+  max_fail_percentage: 0          # stop the rollout if any server fails
+
+  vars:
+    patch_reboot: true
+    patch_security_only: false
+    patch_releasever: "latest"
+    patch_services_to_check:
+      - nginx
+
+  tasks:
+    - name: Record running kernel before patching
+      ansible.builtin.command: uname -r
+      register: kernel_before
+      changed_when: false
+
+    - name: Make sure dnf plugins are installed (provides needs-restarting)
+      ansible.builtin.dnf:
+        name: dnf-plugins-core
+        state: present
+
+    - name: List available updates
+      ansible.builtin.command: >-
+        dnf check-update -q
+        {{ '--security' if patch_security_only | bool else '' }}
+        {{ '--releasever=' ~ patch_releasever if (patch_releasever | length > 0 and ansible_distribution == 'Amazon') else '' }}
+      register: available_updates
+      changed_when: false
+      failed_when: available_updates.rc not in [0, 100]   # 100 = updates available
+
+    - name: Show pending updates
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} ({{ ansible_host | default(inventory_hostname) }}):
+          {{ 'no updates pending' if available_updates.rc == 0
+             else (available_updates.stdout_lines | length) ~ ' package update(s) pending' }}
+
+    - name: Apply updates
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+        update_cache: true
+        security: "{{ patch_security_only | bool }}"
+        releasever: "{{ patch_releasever if (patch_releasever | length > 0 and ansible_distribution == 'Amazon') else omit }}"
+      register: patch_result
+      when: available_updates.rc == 100
+
+    - name: Check whether a reboot is required
+      ansible.builtin.command: dnf needs-restarting -r
+      register: reboot_check
+      changed_when: false
+      failed_when: reboot_check.rc not in [0, 1]          # 1 = reboot required
+
+    - name: Reboot if required
+      ansible.builtin.reboot:
+        reboot_timeout: 900
+        msg: "Rebooting after patching (Ansible)"
+      when:
+        - patch_reboot | bool
+        - reboot_check.rc == 1
+
+    - name: Record running kernel after patching
+      ansible.builtin.command: uname -r
+      register: kernel_after
+      changed_when: false
+
+    - name: Gather service status
+      ansible.builtin.service_facts:
+
+    - name: Make sure important services are running
+      ansible.builtin.service:
+        name: "{{ item }}"
+        state: started
+      loop: "{{ patch_services_to_check }}"
+      when: (item ~ '.service') in ansible_facts.services
+
+    - name: Patch summary
+      ansible.builtin.debug:
+        msg:
+          - "Host:          {{ inventory_hostname }} ({{ ansible_host | default(inventory_hostname) }})"
+          - "Packages:      {{ 'updated' if (patch_result is changed) else 'already up to date' }}"
+          - "Reboot needed: {{ 'yes' if reboot_check.rc == 1 else 'no' }}"
+          - "Rebooted:      {{ 'yes' if (patch_reboot | bool and reboot_check.rc == 1) else 'no' }}"
+          - "Kernel before: {{ kernel_before.stdout }}"
+          - "Kernel after:  {{ kernel_after.stdout }}"
